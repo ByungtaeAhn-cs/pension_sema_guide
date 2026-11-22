@@ -293,6 +293,70 @@ def test_decide_derived_real_rate_needs_both_verified_components(tmp_path, with_
     assert (rc, Decimal(result["riskTotalPct"])) == (0, Decimal(risk_total))
 
 
+def computed(indicator, value, input_value="11.4", sources=2, rank=(1999, 1, 0)):
+    below, equal, above = rank
+    return {**market(indicator, input_value, sources=sources), "value": str(value),
+            "computed": {"by": "valuation.py", "metric": "test", "inputValue": str(input_value), "direction": 1,
+                         "rank": {"below": below, "equal": equal, "above": above},
+                         "window": {"points": below + equal + above}}}
+
+
+APPROVED = policy_with(_meta__status="approved", _meta__approvedBy="형", _meta__approvedAt="2026-11-22",
+                       _meta__approvalSource="https://discord.example/owner")
+
+
+@pytest.mark.parametrize("policy,sources,europe,verified,note", [
+    (POLICY, 2, "20", False, "정책 승인 전"),
+    (APPROVED, 2, "15", True, "코드 계산"),
+    (APPROVED, 1, "20", False, "독립 출처 1곳"),
+])
+def test_decide_code_computed_observation_counts_only_after_approval(tmp_path, policy, sources, europe, verified, note):
+    months = {m: [computed("europe_val_pct", 100, sources=sources)] for m in months_between("2026-06", 6)}
+    rc, result = decide(tmp_path, "2026-11", log_file(tmp_path, months), policy=policy)
+    audit = result["observations"][0]
+    assert (rc, result["basePct"]["europe"], audit["verified"]) == (0, europe, verified)
+    assert note in audit["note"]
+
+
+@pytest.mark.parametrize("value,rank,verified", [("100", (1999, 1, 0), True), ("50", (1999, 1, 0), False),
+                                                ("100", (6, 0, 0), False)])
+def test_decide_computed_value_must_follow_from_its_rank(tmp_path, value, rank, verified):
+    months = {m: [computed("europe_val_pct", value, rank=rank)] for m in months_between("2026-06", 6)}
+    rc, result = decide(tmp_path, "2026-11", log_file(tmp_path, months), policy=APPROVED)
+    audit = result["observations"][0]
+    assert (rc, audit["verified"]) == (0, verified)
+    assert verified or "계산 근거" in audit["note"]
+
+
+def test_decide_reads_several_logs_and_refuses_one_indicator_twice(tmp_path):
+    months = months_between("2026-06", 6)
+    other = tmp_path / "other"
+    other.mkdir()
+    macro = log_file(tmp_path, {m: [market("europe_val_pct", 100)] for m in months})
+    rates = log_file(other, {m: [official("real_rate", "1")] for m in months})
+    rc, result = decide(tmp_path, "2026-11", macro, extra=("--log", str(rates)))
+    assert (rc, result["basePct"]["europe"], result["basePct"]["kr"]) == (0, "15", "25")
+    twice = log_file(other, {m: [market("europe_val_pct", 100)] for m in months})
+    rc, result = decide(tmp_path, "2026-11", macro, extra=("--log", str(twice)))
+    assert rc == 1 and "중복" in result["messages"][0]
+
+
+def test_valuation_log_leaves_a_draft_policy_decision_and_target_unchanged(tmp_path):
+    months = months_between("2026-06", 6)
+    other = tmp_path / "valuation"
+    other.mkdir()
+    macro = log_file(tmp_path, {m: [] for m in months})
+    valuation = log_file(other, {m: [computed("europe_val_pct", 100)] for m in months})
+    _, alone = decide(tmp_path, "2026-11", macro)
+    _, joined = decide(tmp_path, "2026-11", macro, extra=("--log", str(valuation)))
+    assert (joined["basePct"], joined["candidatePct"]) == (alone["basePct"], alone["candidatePct"])
+    targets = []
+    for name, decision in (("alone", alone), ("joined", joined)):
+        _, target, _ = cli(tmp_path, "allocate", "--decision", str(write(tmp_path / f"{name}.json", decision)))
+        targets.append(json.dumps({k: target[k] for k in ("allocation", "sleeves", "riskTotalPct")}, sort_keys=True))
+    assert targets[0] == targets[1]
+
+
 def test_decide_needs_min_verified_months(tmp_path):
     months = {m: ([market("europe_val_pct", 100)] if i < 2 else []) for i, m in enumerate(months_between("2026-06", 6))}
     rc, result = decide(tmp_path, "2026-11", log_file(tmp_path, months))

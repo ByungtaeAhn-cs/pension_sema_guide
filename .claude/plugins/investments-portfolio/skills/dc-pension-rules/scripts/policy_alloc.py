@@ -368,18 +368,60 @@ def site(url: str) -> str:
     return ".".join(labels[-2:])
 
 
-def verify(observation: object, indicator: Indicator | None) -> tuple[Decimal | None, str]:
-    """검증되면 (값, 근거), 아니면 (None, 결측 사유). 결측 관측은 비중 계산에 들어가지 않는다."""
+def verify(observation: object, indicator: Indicator | None, approved: bool = False) -> tuple[Decimal | None, str]:
+    """검증되면 (값, 근거), 아니면 (None, 결측 사유). 결측 관측은 비중 계산에 들어가지 않는다.
+
+    `computed`가 있는 관측(valuation.py가 출처 시계열로 계산한 백분위 등)은 출처가 계산 입력값(`inputValue`)을
+    같은 기준일로 뒷받침해야 하고, 정책이 승인(approved)되기 전에는 검증을 통과해도 비중에 쓰지 않는다.
+    """
     if indicator is None:
         return None, "결측: 정책에 없는 지표"
     if indicator.minus is not None:
         return None, "결측: 계산 지표는 직접 관측을 받지 않음(구성 지표로 계산)"
     if not isinstance(observation, dict):
         return None, "결측: 관측 형식 오류"
+    computed = observation.get("computed")
+    if computed is not None:
+        if not isinstance(computed, dict):
+            return None, "결측: 계산 관측 형식 오류"
+        value, note = verify_sources(observation, indicator, computed.get("inputValue"), computed.get("missing"))
+        if value is not None and (mismatch := rank_mismatch(value, computed)):
+            value, note = None, mismatch
+        if not approved:
+            reason = note if value is None else "결측: " + note.removeprefix("검증: ") + " 통과"
+            return None, reason + " · 정책 승인 전에는 코드 계산 지표를 비중에 쓰지 않음(효과 0)"
+        return value, note if value is None else note + " · 코드 계산 지표"
+    return verify_sources(observation, indicator, observation.get("value"))
+
+
+def rank_mismatch(value: Decimal, computed: dict) -> str | None:
+    """백분위 값이 함께 적힌 순위·창에서 나오는지 다시 계산한다: (덜 과열인 점 + 같은 점/2) ÷ 창 점수 × 100, 0.1 짝수 반올림.
+
+    최신 값은 자기 창 안에 있으므로 같은 점은 적어도 1개다.
+    """
+    rank, window, direction = computed.get("rank"), computed.get("window"), computed.get("direction")
+    try:
+        below, equal, above = (whole(mapping(rank, "rank")[k], f"rank.{k}", 0) for k in ("below", "equal", "above"))
+        points = whole(mapping(window, "window")["points"], "window.points")
+    except (InputError, KeyError):
+        return "결측: 계산 근거(순위·창) 없음"
+    if below + equal + above != points or equal < 1 or direction not in (1, -1):
+        return "결측: 계산 근거(순위·창·방향)가 서로 맞지 않음"
+    cooler = below if direction > 0 else above
+    expected = ((Decimal(cooler) + Decimal(equal) / 2) / points * HUNDRED).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+    if value != expected:
+        return f"결측: 값 {value}이 계산 근거(순위·창)로 나오는 {expected}와 다름"
+    return None
+
+
+def verify_sources(observation: dict, indicator: Indicator, supported: object,
+                   missing: object = None) -> tuple[Decimal | None, str]:
+    """출처 규칙: 출처마다 `supported`와 같은 값(허용 오차 안)·같은 기준일·원문이 있어야 한 곳으로 센다."""
     try:
         value = signed(observation.get("value"), "value")
+        target = signed(supported, "value")
     except InputError:
-        return None, "결측: 값 없음"
+        return None, str(missing) if isinstance(missing, str) and missing.startswith("결측") else "결측: 값 없음"
     if observation.get("sourceKind") != indicator.source_kind:
         return None, f"결측: 출처 종류가 정책({indicator.source_kind})과 다름"
     as_of = observation.get("asOf")
@@ -393,7 +435,7 @@ def verify(observation: object, indicator: Indicator | None) -> tuple[Decimal | 
             source_value = signed(source.get("value"), "source.value")
         except InputError:
             continue
-        if source.get("asOf") == as_of and abs(source_value - value) <= indicator.tolerance:
+        if source.get("asOf") == as_of and abs(source_value - target) <= indicator.tolerance:
             good.append(source)
     if indicator.source_kind == "official":
         if any(s["publisher"] in indicator.publishers for s in good):
@@ -434,6 +476,23 @@ def load_log(path: Path | None) -> dict[int, dict]:
     return log
 
 
+def load_logs(paths: list[Path] | None) -> dict[int, dict]:
+    """여러 월 누적 파일(예: macro-log + valuation-log)을 달별로 합친다. 같은 달 같은 지표가 두 파일에 있으면 오류."""
+    merged: dict[int, dict] = {}
+    for path in paths or []:
+        for index, entry in load_log(path).items():
+            if index not in merged:
+                merged[index] = entry
+                continue
+            first = merged[index]
+            merged[index] = {"month": first["month"], "parts": first.get("parts", [first]) + [entry],
+                             "observations": list(rows(first.get("observations", []), "observations"))
+                             + list(rows(entry.get("observations", []), "observations")),
+                             "alerts": list(rows(first.get("alerts", []), "alerts"))
+                             + list(rows(entry.get("alerts", []), "alerts"))}
+    return merged
+
+
 def verified_series(policy: Policy, log: dict[int, dict], until: int) -> tuple[dict[str, dict[int, Decimal]], list[dict]]:
     series: dict[str, dict[int, Decimal]] = {}
     audit = []
@@ -446,7 +505,7 @@ def verified_series(policy: Policy, log: dict[int, dict], until: int) -> tuple[d
             if iid in seen:
                 raise InputError(f"{month_name(index)}: 지표 {iid} 관측 중복")
             seen.add(iid)
-            value, note = verify(observation, policy.indicators.get(iid))
+            value, note = verify(observation, policy.indicators.get(iid), policy.status == "approved")
             if value is not None:
                 value, note = fresh(value, note, observation.get("asOf"), index, policy.indicators[iid].max_age)
             audit.append({"month": month_name(index), "indicator": iid, "value": observation.get("value"),
@@ -946,7 +1005,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--policy", type=Path, required=True)
         command.add_argument("--funds-dir", type=Path, default=Path("funds"))
     for command in (allocate_cmd, decide_cmd):
-        command.add_argument("--log", type=Path, help="월 누적 지표 JSONL")
+        command.add_argument("--log", type=Path, action="append",
+                             help="월 누적 지표 JSONL. 여러 번 주면 달별로 합침(예: macro-log + valuation-log)")
         command.add_argument("--month", help="결정·계산 기준 월 YYYY-MM")
     args = parser.parse_args(argv)
     code = 0
@@ -958,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "decide":
             if args.month is None:
                 raise InputError("decide에는 --month 필요")
-            log = load_log(args.log)
+            log = load_logs(args.log)
             previous = dc.load_json(args.previous) if args.previous else None
             inputs.update(log={month_name(k): v for k, v in sorted(log.items())}, previous=previous, month=args.month,
                           acknowledge=args.acknowledge_alerts)
@@ -966,7 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             catalog = dc.Catalog(args.funds_dir)
             if args.command == "allocate":
-                log = load_log(args.log) if args.log else None
+                log = load_logs(args.log) if args.log else None
                 decision = dc.load_json(args.decision) if args.decision else None
                 inputs.update(decision=decision, month=args.month,
                               log={month_name(k): v for k, v in sorted(log.items())} if log else None)
