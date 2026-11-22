@@ -26,7 +26,9 @@ LLM: 결과 설명만(숫자는 JSON에서 렌더)
 
 ```bash
 S=.claude/plugins/investments-portfolio/skills/dc-pension-rules/scripts
-python3 $S/policy_alloc.py decide   --policy <정책.json> --log <macro-log.jsonl> --month 2026-11 [--previous <지난 결정.json>] --out <결정.json>
+python3 $S/policy_alloc.py decide   --policy <정책.json> --log <macro-log.jsonl> [--log <valuation-log.jsonl>] --month 2026-11 [--previous <지난 결정.json>] --out <결정.json>
+python3 $S/valuation.py fetch --store <store.json>; python3 $S/valuation.py check --store <store.json> --as-of 2026-11-27 --out <latest.json>
+python3 $S/valuation.py record --latest <latest.json> --log <valuation-log.jsonl> --month 2026-11
 python3 $S/policy_alloc.py allocate --policy <정책.json> [--decision <결정.json>] [--log ... --month ...] --out <목표.json>
 python3 $S/policy_alloc.py rebalance --policy <정책.json> --target <목표.json> --holdings <보유.json> [--contributions <부담금.json>]
 python3 $S/tilt_validation.py --policy <정책.json> --history <월별 원자료.json> --out <보고서.json>
@@ -59,6 +61,8 @@ python3 $S/tilt_validation.py --policy <정책.json> --history <월별 원자료
 - `market`: 서로 다른 발행처 **그리고** 서로 다른 등록 도메인(포트·www·하위 도메인은 같은 곳으로 셈, 예: `ecos.bok.or.kr`와 `www.bok.or.kr:443`은 한 곳)이 2곳 이상, 같은 기준일, 값 차이가 `tolerance` 이하.
 - `derived`: 직접 관측을 받지 않는다. 같은 달 두 구성 지표가 모두 검증됐을 때만 a − b로 계산한다(예: 실질금리 = 기준금리 − 소비자물가 상승률).
 - 기준일(`asOf`, YYYY-MM…)이 기록한 달보다 뒤이거나 `maxAgeMonths`보다 오래되면 결측이다(옛 값을 이번 달 값으로 쓰지 않게).
+- **코드 계산 관측**(`computed`가 있는 관측, 예: `valuation.py`가 낸 백분위): 출처는 관측 값(백분위)이 아니라 계산 입력값(`computed.inputValue`, 예: PER 11.40)을 같은 기준일로 뒷받침해야 하고 위 official·market 규칙을 그대로 따른다. 값(백분위)은 함께 적힌 순위·창(`computed.rank`·`window`·`direction`)에서 다시 계산해 같아야 한다. 그리고 **정책이 `approved`가 아니면 검증을 통과해도 결측**("정책 승인 전에는 코드 계산 지표를 비중에 쓰지 않음(효과 0)")이다. 값이 없는 계산 관측은 `computed.missing` 사유가 그대로 남는다.
+- `--log`는 여러 번 줄 수 있다(예: LLM이 쌓는 `macro-log.jsonl` + `valuation.py`가 쌓는 `valuation-log.jsonl`). 같은 달 줄은 합치고, 같은 달 같은 지표가 두 파일에 있으면 오류다. 하나만 주면 예전과 같은 바이트가 나온다(예전엔 두 번 주면 마지막 것만 읽었다).
 - 위 조건을 못 맞추면 그 관측은 **결측**이고 비중 계산에 들어가지 않는다. 관측마다 판정 사유가 출력 `observations`에 남는다.
 
 **월 누적 형식(`macro-log.jsonl`).** 한 달에 한 줄: `{"month":"YYYY-MM","collectedAt":...,"observations":[...],"alerts":[...]}`. 같은 달 두 줄, 같은 달 같은 지표 두 번은 오류.
@@ -81,6 +85,16 @@ python3 $S/tilt_validation.py --policy <정책.json> --history <월별 원자료
 | 위험 총합 이동 | ±5%p, 위로는 70% 한도 | 퇴직연금감독규정 제11조①의 70% 한도. 위험 목표가 70이면 위로는 못 간다 |
 | 한 묶음의 neutral 대비 최대 이탈 | 장기 5 + 단기 5 = 10%p | 위 둘의 합. 묶음 비중은 0 아래로 못 간다 |
 | 유지 임계 | 2%p 미만 변화는 유지 | 형 승인 주기. 작은 변화로 거래하지 않게 한다 |
+
+## 3.1 밸류에이션 백분위와 과열 점검 (`valuation.py`)
+
+형 말(2026-11-22 #geumdori): "여기서 말하는 가치 분석을 하는 기능 검토 해봐" / "꼼꼼하게 만들어봐". 쓰임새는 둘이다. ① 장기 기본 비중의 `kr/us/dev/em_valuation_pct` 칸을 채울 수 있게 한다(켜는 건 형 승인 뒤). ② 일요일 주간 경제 보고서에 "과열 점검" 절을 코드 출력으로 넣는다(비중은 안 움직임). 밸류에이션은 10년 수익률과 관계는 있어도 시점을 못 맞히므로 단기 타이밍 신호로 쓰지 않는다.
+
+1. **수집(`fetch`)**: 약관이 허용한 출처만. 한국은행 ECOS Open API(901Y014 코스피 PER·배당수익률·시가총액·회사수, 901Y056 신용융자 잔고·투자자 예탁금, 200Y105 명목 GDP), 한국거래소 Open API 지수 일별시세의 상장시가총액(코스피·코스피200·코스피200 정보기술·코스피200 초대형제외·KRX TMI·KRX 반도체, 2010년부터 월말 거래일), 미 연준 Z.1 공개 CSV(LM103164105 비금융법인 주식 시가, FU086902005 GDP). FRED는 API로 받은 자료의 저장을 약관이 금지해 쓰지 않는다(Z.1은 연준 사이트에서 직접). 원시 값은 git 무시 경로 `confidentialData/market-data/valuation-store.json`에만 쌓고, 값이 바뀐 기간은 `revisions`에 남는다. 키 값은 출력·저장하지 않는다(URL의 키는 `(인증키)`로 바꾼다). 출처별 약관 원문은 `reviews/sema-valuation-bubble.md`.
+2. **판정(`check`)**: 외부 접속 없이 store만 읽어 Decimal로 계산한다. 같은 store·같은 `--as-of`면 같은 바이트. 지표마다 최근 값·기준 기간, 과거 달력 창(최근 240개월·80분기·20년 안의 점, 빈 기간은 점수에서 빠짐) 안 **과열 쪽 중간 순위 백분위** = (덜 과열인 점 + 같은 점/2) ÷ 창 점수 × 100(배당수익률처럼 낮을수록 비싼 지표는 낮은 쪽 기준), 범위·중앙값, 출처를 적는다. 창이 최소(월 60·분기 20·연 10점)보다 짧으면 백분위는 결측("표본 부족"), 목표보다 짧으면 "창 짧음". 기준 기간이 공표 지연보다 오래되면(ECOS 월 2개월·Z.1 분기 6개월·연 23개월·KRX 7일) "기준일 오래됨" 경고를 붙이고 값은 그대로 보인다. KRX 비율은 모든 입력 지수에 값이 있는 같은 날짜만 쓰고(그 달 마지막 공통 거래일, 그 달이 아직 확정 전이면(마지막 날부터 7일 안이거나 일부 지수만 온 경우) "그 달 확정 전 최근 거래일(월말 아님)"이라 하고, 확정 전 달은 받을 때마다 최근 날부터 다시 묻는다), `--as-of` 뒤에 끝나는 기간은 쓰지 않는다. 이번 받기가 실패해 전에 받은 값으로 계산한 줄은 "최근 받기 실패(이전 값)"로 표시하고, 실패 메시지는 키를 `***`로 가린다. 모든 지표는 한 곳 출처다(ECOS는 한국거래소·금융투자협회 작성 통계를 게시, KRX·Z.1은 작성 기관 자체). 보고서 표시 기준(90 이상 높음, 80 이상 다소 높음, 10 이하 낮음)은 문구만 정하는 제안값이다(형 미승인).
+3. **지표**: 밸류에이션 = 코스피 PER·배당수익률·이익수익률(100/PER) − 국고채 10년(ECOS 721Y001)·연말 시총/GDP, 미국 비금융법인 주식 시가/최근 4분기 GDP. 대중 참여 = 신용융자 잔고(규모와 코스피+코스닥 시총 대비), 투자자 예탁금/시총. 상장 = 상장회사 수 12개월 순증(신규상장 건수 아님). 쏠림 = 코스피200 정보기술/코스피, 초대형주(코스피200 중 유동시총 비중 10% 초과로 초대형제외 지수가 뺀 종목)/코스피, KRX 반도체/KRX TMI. 결측으로 두는 것: 공모 건수·금액(허용 출처 없음), 삼성전자+SK하이닉스 직접 비중(KRX 종목 API 미승인, 401), 선진국·신흥국 밸류에이션(허용 출처 없음).
+4. **정책 지표(`record`)**: `kr_valuation_pct` = 코스피 PER 백분위(`sourceKind` market, 출처 1곳), `us_valuation_pct` = 미국 주식 시가/GDP 백분위(official, 연준), `dev_valuation_pct`·`em_valuation_pct` = 값 없음 + 결측 사유. 달마다 한 줄을 `valuation-log.jsonl`에 남기고(같은 달 다른 줄은 `--replace` 없이 안 바꿈. `sema-valuation.sh`는 `--replace`로 그 달 줄을 그 달 마지막 실행 값으로 두고 지난 달 줄은 건드리지 않음), `decide --log macro-log --log valuation-log`로 읽는다. 지금 형 정책(`draft-unapproved`, 두 지표 모두 market·독립 2곳·maxAgeMonths 1)에서는 네 칸 모두 결측 → 효과 0이다. 켜려면 형이 ① 정책 승인 ② 지표 정의(한 곳 공식 통계를 받을지: `official`+`officialPublishers`, 공표 지연에 맞는 `maxAgeMonths`)를 정해야 한다.
+5. **돌리기**: `~/.geumdori/bin/sema-valuation.sh [--report | --dry-run] [--as-of]`. 기본은 fetch → check → (받기가 모두 성공했을 때) record. 주간 경제 보고서 lane이 `--report --as-of <금요일>`로 돌려 "과열 점검" 글을 그대로 옮긴다(템플릿 `~/.geumdori/briefs/weekly-econ-template.md` 7번). `--dry-run`은 store·log 임시 사본만 쓴다.
 
 ## 4. 단기 기울이기 (기본 꺼짐)
 
@@ -109,7 +123,7 @@ KRX Open API 키는 2026-11-18에 들어왔다(`~/.config/dori-secrets/krx`, 지
 | 추세 | KOSPI200·S&P500 등 월말 지수 | 같음, `revisionFree` |
 | 금리 방향 | 한국은행 기준금리 | 공식 1차 출처, `revisionFree` |
 | 신용 스프레드 | 회사채(AA-) 3년 − 국고채 3년 | 공식 통계 또는 독립 2곳 |
-| 밸류에이션 | 지역별 PER·CAPE 등의 자기 역사 백분위 | 독립 2곳 이상 또는 공식 통계. 단일 발행처 지수(예: 한 대학의 CAPE)는 `market` 2곳 조건을 못 맞춰 결측이 된다 |
+| 밸류에이션 | 지역별 PER·CAPE 등의 자기 역사 백분위 | 독립 2곳 이상 또는 공식 통계. 단일 발행처 지수(예: 한 대학의 CAPE)는 `market` 2곳 조건을 못 맞춰 결측이 된다. 한국·미국은 `valuation.py`가 계산(§3.1, 한 곳 출처), 선진국·신흥국은 결측 |
 | 실질금리 | 기준금리(한국은행) − 소비자물가 상승률(통계청) | `derived`. 물가는 수정될 수 있어 검증 자료에서는 `pointInTime`이거나 공표 지연을 적어야 한다 |
 
 Yahoo Finance처럼 약관이 자동 수집을 금지하는 출처는 쓰지 않는다. 시계열은 공개 저장소에 올리지 않는다.
@@ -121,7 +135,7 @@ Yahoo Finance처럼 약관이 자동 수집을 금지하는 출처는 쓰지 않
 | 한국 기준금리 | 한국은행 통화정책 결정 공표(공식 1차) | 수집 가능(공식 사실). ECOS API 약관은 원문 미확인 |
 | 소비자물가 상승률 | KOSIS OpenAPI(약관이 프로그램 이용 허용, 출처 표시) | 수집 가능 → 실질금리(`derived`) 계산 가능 |
 | 미국 10년 실질금리(TIPS) | 미 재무부 Daily Treasury Interest Rate XML Feed(GET 허용, 2003년부터) | 수집 가능 |
-| 지역별 밸류에이션(CAPE·PER 백분위) | 없음. MSCI·FTSE Russell은 라이선스 필요, Shiller(미국만) 자동 수집 허가 문구 미확인, KRX Open API는 PER 이력 미확인·제3자 제공 금지 | **결측 유지.** 형 결정: 라이선스 구매 / 다른 지표로 대체 / 사람이 공식 공표를 매달 확인 |
+| 지역별 밸류에이션(CAPE·PER 백분위) | 2026-11-22 다시 조사(reviews/sema-valuation-bubble.md): 한국 = ECOS 901Y014 코스피 PER(2004-01~, 약관 제5조·제7조: 비상업·출처 표시로 이용 가능), 미국 = 연준 Z.1 직접(공공 영역) 주식 시가/GDP. MSCI·S&P는 사전 허락 필요, JPX·World Bank(WFE)·Shiller 허용 문구 미확인, FRED 저장 금지 | 한국·미국은 `valuation.py`로 계산(한 곳 출처라 지금 정책 정의에서는 결측), 선진국·신흥국 **결측 유지** |
 | 국내 지수 월말값 | KRX Open API(인증키, 2010년부터, 제3자 제공 금지) | 키가 들어오면 로컬 사용 가능 |
 | 해외 지역 지수 총수익률 | 없음(MSCI 등 라이선스) | 단기 검증 자료가 모자람 → 검증 대기 |
 | 신용 스프레드 | 미국 Baa(Moody's)는 재배포 금지, ICE HY OAS는 FRED에서 최근 3년만, 한국 회사채는 ECOS 시계열 권리 미확인 | 결측 |
@@ -182,5 +196,6 @@ Yahoo Finance처럼 약관이 자동 수집을 금지하는 출처는 쓰지 않
 - 형 정책 초안은 미승인이다. 형 돈에는 아무것도 적용하지 않았다.
 - 장기 지표는 아직 하나도 검증되지 않았다(첫 달 수집 전). 그래서 형 폴더의 새 경로 비중은 정책 neutral(= 11-17 제안의 묶음 비중)과 같다.
 - 단기 규칙은 검증 대기다(자료 없음).
+- `valuation.py` 백분위는 최신 값(사후 수정본) 기준이다. 그때 공개됐던 값(point-in-time)이 아니어서 단기 검증 자료로는 `revised`다. 후행 PER은 이익이 급감한 해에 높게 나온다. 초대형주 종목 구성은 지수 규칙(유동시총 비중 10% 초과)에 따라 바뀌고, 초대형제외 지수 시총은 API에 2018-11(지수 출시)부터만 있어 창이 짧다.
 - 펀드를 역할별 점수로 자동 선택하는 기능은 없다.
 - `classify_funds.py`의 테마 정규식 `골드|금`이 '퇴직연금'의 '금'에도 걸려, 많은 펀드에 `gold` 테마가 붙는다. 형 정책 초안은 `match`에 gold를 쓰지 않는다(후속 수리 대상).
