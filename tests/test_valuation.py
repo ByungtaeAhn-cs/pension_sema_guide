@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import copy
 import http.server
+import ssl
 import io
 import json
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import zipfile
 from decimal import Decimal
@@ -240,8 +242,8 @@ def test_late_krx_value_is_picked_up_before_the_month_settles(tmp_path, monkeypa
             raise va.Missing("not under test")
         if not url.endswith("basDd=20260930") or "kospi_dd_trd" not in url:
             return {"OutBlock_1": []}
-        rows = [{"IDX_NM": "코스피", "MKTCAP": "100"}]
-        return {"OutBlock_1": rows + ([{"IDX_NM": "코스피 200", "MKTCAP": "60"}] if late["arrived"] else [])}
+        rows = [{"BAS_DD": "20260930", "IDX_NM": "코스피", "MKTCAP": "100"}]
+        return {"OutBlock_1": rows + ([{"BAS_DD": "20260930", "IDX_NM": "코스피 200", "MKTCAP": "60"}] if late["arrived"] else [])}
 
     monkeypatch.setattr(va, "http_json", krx)
     monkeypatch.setattr(va, "http_bytes", krx)
@@ -266,7 +268,7 @@ def test_partial_krx_month_end_is_asked_again(tmp_path, monkeypatch):
             raise va.Missing("not under test")
         day = url.rsplit("=", 1)[1]
         shown = names if (day != "20261030" or late["arrived"]) else ("코스피",)
-        return {"OutBlock_1": [{"IDX_NM": n, "MKTCAP": "100"} for n in shown]}
+        return {"OutBlock_1": [{"BAS_DD": day, "IDX_NM": n, "MKTCAP": "100"} for n in shown]}
 
     monkeypatch.setattr(va, "http_json", krx)
     monkeypatch.setattr(va, "http_bytes", krx)
@@ -376,8 +378,12 @@ def test_parsers_read_real_shapes_and_errors_hide_keys():
     assert va.parse_ecos(ecos, "M") == {"2026-08": "11.2", "2026-09": "11.4"}
     with pytest.raises(va.Missing, match="INFO-200"):
         va.parse_ecos({"RESULT": {"CODE": "INFO-200", "MESSAGE": "해당하는 데이터가 없습니다."}}, "M")
-    block = [{"IDX_NM": "코스피", "MKTCAP": "3990987923241281"}, {"IDX_NM": "코스피 200 초대형제외 지수", "MKTCAP": ""}]
-    assert va.krx_values(block, ("코스피", "코스피 200 초대형제외 지수")) == {"코스피": "3990987923241281"}
+    block = [{"BAS_DD": "20261120", "IDX_NM": "코스피", "MKTCAP": "3990987923241281"},
+             {"BAS_DD": "20261120", "IDX_NM": "코스피 200 초대형제외 지수", "MKTCAP": ""}]
+    assert va.krx_values(block, ("코스피", "코스피 200 초대형제외 지수"), "20261120") == {"코스피": "3990987923241281"}
+    for bad in ({"IDX_NM": "코스피", "MKTCAP": "1"}, {"BAS_DD": "20261119", "IDX_NM": "코스피", "MKTCAP": "1"}):
+        with pytest.raises(va.Missing, match="BAS_DD"):
+            va.krx_values([bad], ("코스피",), "20261120")  # 날짜 없는·다른 날 행은 검산 근거가 못 됨
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("csv/F51_1_s.csv", "date,LM893064105.Q,LM103164105.Q\n2026:Q1,1,80\n2026:Q2,2,ND\n")
@@ -398,7 +404,7 @@ def test_top2_share_is_computed_from_stock_daily_trades_and_settled_months_are_n
     assert data["series"]["krx_hynix_mcap"]["points"] == {"2026-10-30": "160", "2026-11-20": "200"}
     # 분모 = 그날 유가증권 전 종목(삼성전자우 포함) 합, 분자에는 우선주 없음
     assert data["series"]["krx_kospi_stocks_mcap"]["points"] == {"2026-10-30": "1000", "2026-11-20": "1000"}
-    assert {key for _, _, key in krx.seen if key} == {"FAKEKRXKEY"}
+    assert {key for endpoint, _, key in krx.seen if not endpoint.startswith("/")} == {"FAKEKRXKEY"}
     assert data["krxMonths"]["sto/stk_bydd_trd"]["2026-10"]["final"] is True
     share = row(va.check(data, va.date(2026, 11, 20)), "kr_top2_share")
     assert (share["latest"]["period"], share["latest"]["value"], share["latestDay"]) == ("2026-11", "50.00", "2026-11-20")
@@ -557,3 +563,25 @@ def test_krx_response_without_a_block_list_is_a_failure_not_a_holiday(tmp_path, 
     data = json.loads(store.read_text(encoding="utf-8"))
     assert code == 1 and any(p.startswith("krx_samsung_mcap") and "OutBlock_1" in p for p in result["problems"])
     assert not data["krxEmpty"].get("sto/stk_bydd_trd") and not data["krxMonths"].get("sto/stk_bydd_trd")
+
+
+@pytest.mark.parametrize("error, transient", [
+    (urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed")), False),
+    (ssl.SSLError("wrong version number"), False),
+    (urllib.error.URLError("unknown url type: htps"), False),
+    (urllib.error.URLError(TimeoutError("timed out")), True),
+    (TimeoutError("The read operation timed out"), True),
+    (ConnectionResetError("reset by peer"), True),
+])
+def test_only_passing_network_errors_are_retried(monkeypatch, error, transient):
+    calls = []
+
+    def urlopen(request, timeout):
+        calls.append(request.full_url)
+        raise error
+
+    monkeypatch.setattr(va.urllib.request, "urlopen", urlopen)
+    with pytest.raises(va.Missing) as caught:
+        va.krx_caller("FAKEKRXKEY", ("FAKEKRXKEY",))("https://data-dbg.krx.co.kr/svc/apis/sto/stk_bydd_trd?basDd=20261120")
+    assert caught.value.transient is transient
+    assert len(calls) == (1 + va.KRX_RETRIES if transient else 1)

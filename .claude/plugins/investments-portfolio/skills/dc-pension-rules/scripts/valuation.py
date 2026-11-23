@@ -19,6 +19,8 @@ import http.client
 import io
 import json
 import os
+import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -274,10 +276,18 @@ def http_bytes(url: str, headers: dict[str, str], secrets: tuple[str, ...], limi
                       status=exc.code, transient=exc.code == 429 or exc.code >= 500) from None
     except (OSError, http.client.HTTPException) as exc:
         raise Missing(f"{urllib.parse.urlsplit(url).hostname}: {type(exc).__name__}: {scrub(str(exc), secrets)}",
-                      transient=True) from None
+                      transient=passing(exc)) from None
     if len(body) > limit:
         raise Missing(f"{urllib.parse.urlsplit(url).hostname}: 응답이 {limit}바이트보다 큼")
     return body
+
+
+def passing(exc: BaseException) -> bool:
+    """다시 물으면 나을 수 있는 네트워크 오류만(시간 초과·연결 끊김·이름 조회·응답 중단). 인증서·TLS·주소 형식 오류는 같으니 다시 안 묻는다."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLError):
+        return False
+    return isinstance(reason, (TimeoutError, ConnectionError, socket.gaierror, http.client.HTTPException))
 
 
 def http_json(url: str, headers: dict[str, str], secrets: tuple[str, ...]) -> object:
@@ -313,10 +323,11 @@ def parse_ecos(payload: object, cycle: str) -> dict[str, str]:
     return points
 
 
-def krx_values(block: list[dict], names: tuple[str, ...], day: str | None = None) -> dict[str, str]:
+def krx_values(block: list[dict], names: tuple[str, ...], day: str) -> dict[str, str]:
+    """지수 일별시세 하루치(day = 물은 basDd) → 고른 지수의 MKTCAP. 날짜 없는·다른 날 행은 그날 값이라고 볼 수 없어 받기 실패."""
     out = {}
     for row in block:
-        if day is not None and row.get("BAS_DD", day) != day:
+        if row.get("BAS_DD") != day:
             raise Missing(f"지수 일별시세 행 BAS_DD {row.get('BAS_DD')!r}이 물은 날 {day}와 다름")
         name = row.get("IDX_NM")
         value = number_text(row.get("MKTCAP"))
