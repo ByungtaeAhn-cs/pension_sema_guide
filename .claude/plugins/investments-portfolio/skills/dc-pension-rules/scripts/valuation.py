@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """밸류에이션 수준·대중 참여(빚투)·상장 증가·업종/초대형주 쏠림을 약관이 허용한 출처에서만 모아 과거 분포 백분위로 보인다.
 
-fetch  : 한국은행 ECOS Open API·한국거래소 Open API(지수)·미 연준 Z.1 공개 CSV만 받아 git 무시 경로(store)에 기간별로 더한다.
+fetch  : 한국은행 ECOS Open API·한국거래소 Open API(지수·유가증권 일별매매정보)·미 연준 Z.1 공개 CSV만 받아 git 무시 경로(store)에
+         기간별로 더한다. KRX 종목 자료는 고른 두 종목과 전 종목 합만 남긴다. KRX 호출은 사이를 띄우고 일시 오류만 상한까지 다시 묻는다.
          FRED는 API로 받은 자료의 저장을 약관이 금지하고, Yahoo 등은 자동 수집 금지라 쓰지 않는다. 키 값은 출력하지 않는다.
 check  : 외부 접속 없이 store만 읽어 Decimal로 계산한다. 같은 store·같은 --as-of면 같은 바이트.
          지표마다 최근 값·기준 기간·과거 창 안 과열 쪽 백분위·범위·출처(모두 한 곳)·결측·기준일 오래됨을 그대로 적는다.
@@ -19,6 +20,8 @@ import io
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -46,6 +49,16 @@ MIN_POINTS = {"M": 60, "Q": 20, "A": 10}
 # 기준 기간 끝 달에서 --as-of 달까지 허용 개월: ECOS 월 자료는 약 2개월 늦게, Z.1은 분기 끝 약 2.5개월 뒤, 연 GDP는 다음 해 3월쯤 나온다.
 MAX_AGE_MONTHS = {"M": 2, "Q": 6, "A": 23}
 KRX_MAX_AGE_DAYS = 7
+# KRX 호출은 사람 속도에 가깝게: 앞 응답이 끝난 뒤 이만큼 쉬고(다시 물을 때는 그 배수), 시간 초과·429·5xx만 이 횟수까지 다시 묻는다.
+KRX_INTERVAL_SECONDS = 1.0
+KRX_RETRIES = 2
+# 유가증권 일별매매정보: 종목코드 → 응답 ISU_NM으로 받아들이는 이름(SK하이닉스는 2012-03 상호 변경 전 "하이닉스").
+STOCK_NAMES = {"005930": ("삼성전자",), "000660": ("하이닉스", "SK하이닉스")}
+KOSPI_STOCKS = "유가증권 전 종목 합"
+# 전 종목 MKTCAP 합 − 같은 날 코스피 지수 상장시가총액(idx/kospi_dd_trd), 지수 대비 % 허용 범위.
+# 2010-01~2026-11 203달 실측 +0.007~+0.176%(늘 전 종목 합이 큼). 아래로 벗어나면 응답에서 행이 빠졌을 수 있고,
+# 위로 벗어나면 다른 시장·중복 행이 섞였을 수 있다. (결과 본 뒤 바꾼 정의: 처음엔 ±0.5%)
+KRX_TOTAL_RANGE_PCT = (Decimal("-0.05"), Decimal("0.5"))
 # 표시 기준(형 미승인 제안): 비중·매매와 무관하고 보고서 문구만 정한다.
 HIGH, ELEVATED, LOW = Decimal(90), Decimal(80), Decimal(10)
 ATTRIBUTION = ("한국은행 ECOS에서 제공된 정보", "한국거래소 통계정보", "Federal Reserve Board Z.1 Financial Accounts(public domain)")
@@ -54,7 +67,9 @@ DEV_EM_MISSING = ("결측: 약관상 자동 수집·저장이 허용된 선진�
 
 
 class Missing(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None, transient: bool = False):
+        super().__init__(message)
+        self.status, self.transient = status, transient
 
 
 @dataclass(frozen=True)
@@ -80,6 +95,10 @@ def krx(sid: str, endpoint: str, name: str) -> Series:
     return Series(sid, "krx", "D", f"{name} 상장시가총액", "원", "한국거래소", (endpoint, name))
 
 
+def krx_stock(sid: str, code: str, label: str) -> Series:
+    return Series(sid, "krx", "D", label, "원", "한국거래소", ("sto/stk_bydd_trd", code))
+
+
 SERIES = {s.id: s for s in (
     ecos("ecos_kospi_per", "901Y014", "M", "1110000", "200401", "KOSPI 주가이익비율(PER)", "배", "한국거래소"),
     ecos("ecos_kospi_dy", "901Y014", "M", "1100000", "200401", "KOSPI 배당수익률", "%", "한국거래소"),
@@ -98,6 +117,9 @@ SERIES = {s.id: s for s in (
     krx("krx_k200_exmega_mcap", "idx/kospi_dd_trd", "코스피 200 초대형제외 지수"),
     krx("krx_tmi_mcap", "idx/krx_dd_trd", "KRX TMI"),
     krx("krx_semi_mcap", "idx/krx_dd_trd", "KRX 반도체"),
+    krx_stock("krx_samsung_mcap", "005930", "삼성전자(보통주 005930) 상장시가총액"),
+    krx_stock("krx_hynix_mcap", "000660", "SK하이닉스(000660) 상장시가총액"),
+    krx_stock("krx_kospi_stocks_mcap", KOSPI_STOCKS, "유가증권시장 전 종목(우선주 포함) 상장시가총액 합"),
     Series("z1_nonfin_equity", "z1", "Q", "Nonfinancial corporate business; corporate equities; liability (market value)",
            "백만 달러", "Federal Reserve Board", ("csv/F51_1_s.csv", "LM103164105.Q")),
     Series("z1_gdp", "z1", "Q", "Gross domestic product (GDP), quarterly flow NSA", "백만 달러", "BEA(연준 Z.1 재게시)",
@@ -180,6 +202,7 @@ class Metric:
     places: Decimal
     note: str
     missing: str | None = None
+    crosscheck: tuple[str, str] | None = None  # (계산에 쓴 합계 시계열, 같은 날 견줄 공식 합계 시계열)
 
 
 CENT, WHOLE = Decimal("0.01"), Decimal(1)
@@ -218,9 +241,12 @@ METRICS = (
            lambda d: both(both(d["krx_k200_mcap"], d["krx_k200_exmega_mcap"], lambda a, b: a - b), d["krx_kospi_mcap"], share),
            CENT, "초대형주 = 코스피200 가운데 유동시총 비중 10%를 넘어 '코스피200 초대형제외 지수'가 뺀 종목. 종목은 시점마다 "
                  "바뀔 수 있고 이름은 확인하지 않았어"),
-    Metric("kr_top2_share", "concentration", "삼성전자+SK하이닉스 시총/코스피 시총", "%", 1, "M", (), None, CENT, "",
-           "결측: KRX Open API 유가증권 일별매매정보(종목별 시가총액) 이용 승인이 없음(HTTP 401). 형이 KRX Open API에서 "
-           "그 서비스 이용 신청을 하면 직접 계산"),
+    Metric("kr_top2_share", "concentration", "삼성전자(보통주)+SK하이닉스 시총/코스피 시총", "%", 1, "M",
+           ("krx_samsung_mcap", "krx_hynix_mcap", "krx_kospi_stocks_mcap"),
+           lambda d: both(both(d["krx_samsung_mcap"], d["krx_hynix_mcap"], lambda a, b: a + b), d["krx_kospi_stocks_mcap"], share),
+           CENT, "유가증권 일별매매정보의 종목별 상장시가총액, 그 달 마지막 거래일. 분자는 보통주만(삼성전자우 등 우선주 빼고), "
+                 "분모는 그날 유가증권시장 전 종목(우선주 포함) 합. SK하이닉스는 2012-03 전 이름 하이닉스",
+           crosscheck=("krx_kospi_stocks_mcap", "krx_kospi_mcap")),
     Metric("kr_semi_share", "concentration", "KRX 반도체 시총/KRX TMI(코스피+코스닥) 시총", "%", 1, "M",
            ("krx_semi_mcap", "krx_tmi_mcap"), lambda d: both(d["krx_semi_mcap"], d["krx_tmi_mcap"], share), CENT,
            "상장시가총액 기준, 그 달 마지막 공통 거래일"),
@@ -243,8 +269,12 @@ def http_bytes(url: str, headers: dict[str, str], secrets: tuple[str, ...], limi
         request = urllib.request.Request(url, headers={"User-Agent": "pension-sema-guide valuation.py", **headers})
         with urllib.request.urlopen(request, timeout=60) as response:
             body = response.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        raise Missing(f"{urllib.parse.urlsplit(url).hostname}: {type(exc).__name__}: {scrub(str(exc), secrets)}",
+                      status=exc.code, transient=exc.code == 429 or exc.code >= 500) from None
     except (OSError, http.client.HTTPException) as exc:
-        raise Missing(f"{urllib.parse.urlsplit(url).hostname}: {type(exc).__name__}: {scrub(str(exc), secrets)}") from None
+        raise Missing(f"{urllib.parse.urlsplit(url).hostname}: {type(exc).__name__}: {scrub(str(exc), secrets)}",
+                      transient=True) from None
     if len(body) > limit:
         raise Missing(f"{urllib.parse.urlsplit(url).hostname}: 응답이 {limit}바이트보다 큼")
     return body
@@ -283,14 +313,82 @@ def parse_ecos(payload: object, cycle: str) -> dict[str, str]:
     return points
 
 
-def krx_values(block: list[dict], names: tuple[str, ...]) -> dict[str, str]:
+def krx_values(block: list[dict], names: tuple[str, ...], day: str | None = None) -> dict[str, str]:
     out = {}
     for row in block:
+        if day is not None and row.get("BAS_DD", day) != day:
+            raise Missing(f"지수 일별시세 행 BAS_DD {row.get('BAS_DD')!r}이 물은 날 {day}와 다름")
         name = row.get("IDX_NM")
         value = number_text(row.get("MKTCAP"))
         if name in names and value is not None and name not in out:
             out[name] = value
     return out
+
+
+def stock_values(block: list[dict], names: tuple[str, ...], day: str) -> dict[str, str]:
+    """유가증권 일별매매정보 하루치(day = 물은 basDd) → 고른 종목코드의 MKTCAP과 전 종목 MKTCAP 합(KOSPI_STOCKS).
+
+    합계는 한 행이라도 빠지면 틀리므로, 모양이 어긋나면(다른 날 행·코스피 아닌 행·같은 코드 두 번·MKTCAP 없음·이름 다름·
+    고른 종목 없음) 조용히 빼지 않고 그날 받기 실패로 멈춘다. 빈 블록은 휴장이다."""
+    out: dict[str, str] = {}
+    total, seen = ZERO, set()
+    for row in block:
+        code, name, market = row.get("ISU_CD"), row.get("ISU_NM"), row.get("MKT_NM")
+        if row.get("BAS_DD") != day:
+            raise Missing(f"유가증권 일별매매정보 행 BAS_DD {row.get('BAS_DD')!r}이 물은 날 {day}와 다름")
+        if market != "KOSPI":
+            raise Missing(f"유가증권 일별매매정보에 KOSPI 아닌 행({code} {market})")
+        if code in seen:
+            raise Missing(f"유가증권 일별매매정보에 종목 {code}이 두 번 나옴")
+        seen.add(code)
+        value = number_text(row.get("MKTCAP"))
+        if value is None:
+            raise Missing(f"종목 {code} MKTCAP 값 없음({row.get('MKTCAP')!r}), 전 종목 합을 못 냄")
+        total += Decimal(value)
+        if code in names:
+            if name not in STOCK_NAMES[code]:
+                raise Missing(f"종목 {code} 이름 {name!r}이 예상({'·'.join(STOCK_NAMES[code])})과 다름")
+            out[code] = value
+    if block:
+        absent = [code for code in names if code != KOSPI_STOCKS and code not in out]
+        if absent:
+            raise Missing(f"유가증권 일별매매정보에 {', '.join(absent)} 없음")
+        if KOSPI_STOCKS in names:
+            out[KOSPI_STOCKS] = str(total)
+    return out
+
+
+def krx_block(payload: object) -> list[dict]:
+    """휴장은 {"OutBlock_1": []}다. OutBlock_1 목록이 없는 200 응답(오류 객체 등)은 휴장으로 보지 않고 받기 실패다."""
+    block = payload.get("OutBlock_1") if isinstance(payload, dict) else None
+    if not isinstance(block, list) or not all(isinstance(row, dict) for row in block):
+        keys = sorted(payload)[:5] if isinstance(payload, dict) else type(payload).__name__
+        raise Missing(f"KRX 응답에 OutBlock_1 목록 없음({keys})")
+    return block
+
+
+def krx_caller(key: str, secrets: tuple[str, ...]) -> Callable[[str], list[dict]]:
+    """KRX 호출 하나: 앞 응답이 끝난 뒤 KRX_INTERVAL_SECONDS(다시 물을 때는 그 배수)만큼 쉬고, 일시 오류만 KRX_RETRIES번까지 다시 묻는다.
+    401·403 같은 거절은 다시 묻지 않는다."""
+    finished: list[float] = []
+
+    def call(url: str) -> list[dict]:
+        attempt = 0
+        while True:
+            if finished:
+                wait = KRX_INTERVAL_SECONDS * (attempt + 1) - (time.monotonic() - finished[0])
+                if wait > 0:
+                    time.sleep(wait)
+            try:
+                return krx_block(http_json(url, {"AUTH_KEY": key}, secrets))
+            except Missing as exc:
+                if not exc.transient or attempt >= KRX_RETRIES:
+                    raise
+                attempt += 1
+            finally:
+                finished[:] = [time.monotonic()]
+
+    return call
 
 
 def z1_column(archive: bytes, member: str, column: str) -> dict[str, str]:
@@ -368,6 +466,7 @@ def fetch(store_path: Path, as_of: date, secrets_dir: Path) -> tuple[dict, int]:
         endpoints.setdefault(s.spec[0], []).append(s)
     current = as_of.strftime("%Y-%m")
     months = [month_key(i) for i in range(pa.month_index(KRX_FIRST_MONTH), pa.month_index(current) + 1)]
+    krx_get = krx_caller(keys["krx"], secrets)
     for endpoint, wanted in sorted(endpoints.items()):
         if not keys["krx"]:
             for s in wanted:
@@ -395,11 +494,14 @@ def fetch(store_path: Path, as_of: date, secrets_dir: Path) -> tuple[dict, int]:
                     continue
                 url = f"{KRX_BASE}{endpoint}?basDd={day:%Y%m%d}"
                 try:
-                    block = mapping(http_json(url, {"AUTH_KEY": keys["krx"]}, secrets), "KRX 응답").get("OutBlock_1") or []
+                    block = krx_get(url)
+                    values = (stock_values(block, names, f"{day:%Y%m%d}") if endpoint.startswith("sto/")
+                              else krx_values(block, names, f"{day:%Y%m%d}"))
                 except Missing as exc:
-                    stopped = str(exc)
+                    stopped = f"{endpoint} basDd={day:%Y%m%d}: {exc}"
+                    if exc.status in (401, 403):
+                        stopped += f" — KRX Open API에서 이 키의 '{endpoint}' 서비스 이용 승인 확인 필요"
                     break
-                values = krx_values(block, names)
                 if not values:
                     if (as_of - day).days >= KRX_SETTLED_DAYS:
                         empty.add(iso)
@@ -437,7 +539,11 @@ def fetch(store_path: Path, as_of: date, secrets_dir: Path) -> tuple[dict, int]:
     store_path.parent.mkdir(parents=True, exist_ok=True)
     store_path.write_text(json.dumps(store, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     counts = {sid: len(store["series"].get(sid, {}).get("points", {})) for sid in sorted(SERIES)}
-    return {"fetch": "PARTIAL" if problems else "OK", "problems": problems, "points": counts}, (1 if problems else 0)
+    # 정책 관측(record)에 들어가는 지표의 입력 시계열 실패만 따로: 표시용 지표(예: 종목 쏠림) 받기 실패가 정책 기록을 막지 않게.
+    policy_inputs = {sid for m in METRICS if m.id in {metric for _, metric, _ in POLICY_OBSERVATIONS} for sid in m.inputs}
+    return {"fetch": "PARTIAL" if problems else "OK", "problems": problems,
+            "policyInputProblems": [p for p in problems if p.split(":", 1)[0] in policy_inputs],
+            "points": counts}, (1 if problems else 0)
 
 
 def series_data(store: dict, as_of: date) -> Data:
@@ -456,18 +562,38 @@ def period_end(period: str, freq: str) -> date:
     return month_end(period) if freq == "M" else date.fromisoformat(as_of_date(period, freq))
 
 
-def month_end_values(metric: Metric, data: Data) -> tuple[Data, str | None]:
-    """KRX 입력은 모든 입력에 값이 있는 같은 날짜만 쓴다: 그 달의 마지막 공통 날짜 값이 월 값이다."""
+def month_end_values(metric: Metric, data: Data) -> tuple[Data, dict[str, str]]:
+    """KRX 입력은 모든 입력에 값이 있는 같은 날짜만 쓴다: 그 달의 마지막 공통 날짜 값이 월 값이다. 달 → 고른 날짜도 돌려준다."""
     daily = [sid for sid in metric.inputs if SERIES[sid].freq == "D"]
     if not daily:
-        return data, None
+        return data, {}
     chosen: dict[str, str] = {}
     for iso in sorted(set.intersection(*(set(data[sid]) for sid in daily))):
         chosen[iso[:7]] = iso
     aligned = dict(data)
     for sid in daily:
         aligned[sid] = {month: data[sid][iso] for month, iso in chosen.items()}
-    return aligned, max(chosen.values()) if chosen else None
+    return aligned, chosen
+
+
+def cross_check(metric: Metric, data: Data, chosen: dict[str, str], window: list[str]) -> dict:
+    """계산에 쓴 합계가 같은 날 공식 합계와 허용 차이 안인지 창 안 달마다 본다(최근 달은 따로 적음)."""
+    total_id, official_id = metric.crosscheck
+    diffs: dict[str, Decimal | None] = {}
+    for month in window:
+        day = chosen[month]
+        total, official = data[total_id].get(day), data[official_id].get(day)
+        diffs[month] = None if total is None or not official else (total - official) / official * HUNDRED
+    low, high = KRX_TOTAL_RANGE_PCT
+    current = diffs[window[-1]]
+    status = "검산 못 함" if current is None else "맞음" if low <= current <= high else "불일치"
+    known = [d for d in diffs.values() if d is not None]
+    pct = lambda d: f"{d.quantize(Decimal('0.001'), rounding=ROUND_HALF_EVEN):+}"  # noqa: E731
+    return {"against": official_id, "day": chosen[window[-1]], "status": status,
+            "diffPct": None if current is None else pct(current), "rangePct": [str(low), str(high)],
+            "windowRangePct": [pct(min(known)), pct(max(known))] if known else None,
+            "mismatchMonths": [m for m, d in diffs.items() if d is not None and not low <= d <= high],
+            "uncheckedMonths": [m for m, d in diffs.items() if d is None]}
 
 
 def period_index(period: str, freq: str) -> int:
@@ -520,7 +646,7 @@ def evaluate(metric: Metric, data: Data, store: dict, as_of: date) -> dict:
            "direction": "높을수록 과열" if metric.direction > 0 else "낮을수록 과열", "note": metric.note,
            "status": "결측", "reason": None, "latest": None, "inputValue": None, "window": None, "heatPct": None,
            "rank": None, "range": None, "level": None, "stale": False, "staleNote": None, "latestDay": None,
-           "latestDayLabel": None, "fetchError": None}
+           "latestDayLabel": None, "fetchError": None, "crossCheck": None}
     last = {sid: max(data[sid]) for sid in metric.inputs if data.get(sid)}
     row["sources"] = source_rows(metric, store, last)
     row["independentSources"] = 1 if row["sources"] else 0
@@ -536,7 +662,8 @@ def evaluate(metric: Metric, data: Data, store: dict, as_of: date) -> dict:
         failed = [f"{sid}({errors[sid]})" for sid in absent if sid in errors]
         row["reason"] = "결측: 자료 없음 " + ", ".join(absent) + (" — 받기 실패 " + "; ".join(failed) if failed else "")
         return row
-    aligned, latest_day = month_end_values(metric, data)
+    aligned, chosen = month_end_values(metric, data)
+    latest_day = max(chosen.values()) if chosen else None
     values = metric.compute(aligned)
     if not values:
         row["reason"] = "결측: 입력 시계열의 겹치는 기간(같은 날짜) 없음"
@@ -548,7 +675,10 @@ def evaluate(metric: Metric, data: Data, store: dict, as_of: date) -> dict:
     row["inputValue"] = str(current)
     first = period_index(latest, metric.freq) - WINDOW[metric.freq] + 1
     window = [p for p in periods if period_index(p, metric.freq) >= first]
-    row["window"] = {"from": window[0], "to": window[-1], "points": len(window), "target": WINDOW[metric.freq]}
+    row["window"] = {"from": window[0], "to": window[-1], "points": len(window), "target": WINDOW[metric.freq],
+                     "dataStart": periods[0]}
+    if metric.crosscheck:
+        row["crossCheck"] = cross_check(metric, data, chosen, window)
     if latest_day:
         row["latestDay"] = latest_day
         records = [mapping(store.get("krxMonths", {}), "krxMonths").get(SERIES[sid].spec[0], {}).get(latest_day[:7], {})
@@ -572,7 +702,10 @@ def evaluate(metric: Metric, data: Data, store: dict, as_of: date) -> dict:
     ordered = sorted(sample)
     middle = len(ordered) // 2
     median = ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
-    status = "기준일 오래됨" if row["stale"] else "최근 받기 실패(이전 값)" if row["fetchError"] else "정상"
+    checked = row["crossCheck"]
+    mismatch = bool(checked and (checked["status"] == "불일치" or checked["mismatchMonths"]))
+    status = ("기준일 오래됨" if row["stale"] else "최근 받기 실패(이전 값)" if row["fetchError"]
+              else "검산 불일치" if mismatch else "검산 못 함" if checked and checked["status"] == "검산 못 함" else "정상")
     row.update(status=status, heatPct=str(rank["heatPct"]), level=level(rank["heatPct"]),
                rank={k: rank[k] for k in ("below", "equal", "above")},
                range={"min": {"period": low, "value": fmt(values[low], metric.places)},
@@ -606,6 +739,23 @@ def observations(rows: dict[str, dict]) -> list[dict]:
     return out
 
 
+def cross_check_text(check: dict) -> str:
+    where = f"분모(전 종목 합)와 {check['day']} 코스피 지수 상장시가총액"
+    allowed = f"허용 {check['rangePct'][0]}~+{check['rangePct'][1]}%"
+    if check["status"] == "검산 못 함":
+        text = f". 경고: 검산 못 함({check['day']} 코스피 지수 상장시가총액 없음)"
+    elif check["status"] == "맞음":
+        text = f". 검산: {where} 차이 {check['diffPct']}%({allowed})"
+    else:
+        text = f". 경고: 검산 불일치, {where} 차이 {check['diffPct']}%({allowed})"
+    months = check["mismatchMonths"]
+    if months:
+        text += f". 경고: 검산 불일치 달 창 안 {len(months)}개({', '.join(months[:3])}{' 등' if len(months) > 3 else ''})"
+    if check["uncheckedMonths"]:
+        text += f". 같은 날 지수 시총이 없어 검산 못 한 달 {len(check['uncheckedMonths'])}개"
+    return text
+
+
 def describe(row: dict) -> str:
     unit = row["unit"]
     if row["latest"] is None:
@@ -620,11 +770,14 @@ def describe(row: dict) -> str:
         text = (head + f" — 과거 {w['from']}~{w['to']} {w['points']}점 중 과열 쪽 백분위 {row['heatPct']}({row['level']}),"
                 f" 더 과열이었던 기간 {hotter}점. 범위 {r['min']['value']}~{r['max']['value']}{unit}, 중앙값 {r['median']}{unit}")
         if w["points"] < w["target"]:
-            text += f". 창 짧음(목표 {w['target']}점)"
+            text += (f". 창 짧음(목표 {w['target']}점, 자료가 {w['from']}부터라)" if w["from"] == w["dataStart"]
+                     else f". 창 짧음(목표 {w['target']}점)")
     if row["stale"]:
         text += f". 경고: 기준일 오래됨({row['staleNote']})"
     if row["fetchError"]:
         text += f". 경고: 이번에 받기 실패, 전에 받은 값으로 계산({row['fetchError']})"
+    if row["crossCheck"]:
+        text += cross_check_text(row["crossCheck"])
     text += f". {row['sourceLabel']}"
     return text + (f". {row['note']}" if row["note"] else "")
 

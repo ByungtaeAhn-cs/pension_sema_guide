@@ -1,10 +1,15 @@
 """valuation.py: 허용 출처 밸류에이션·과열 지표 → 결정적 과거 백분위 → 정책 관측(승인 전 효과 0) 계약."""
 from __future__ import annotations
 
+import copy
+import http.server
 import io
 import json
 import subprocess
 import sys
+import threading
+import time
+import urllib.parse
 import zipfile
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +21,9 @@ SCRIPTS = ROOT / ".claude/plugins/investments-portfolio/skills/dc-pension-rules/
 SCRIPT = SCRIPTS / "valuation.py"
 POLICY_SCRIPT = SCRIPTS / "policy_alloc.py"
 POLICY = json.loads((Path(__file__).parent / "fixtures/policy/policy.json").read_text(encoding="utf-8"))
+# 합성 숫자(실제 KRX 값 아님). 필드 이름·모양만 실제 sto/stk_bydd_trd·idx/kospi_dd_trd 응답과 같다.
+KRX_FIXTURE = json.loads((Path(__file__).parent / "fixtures/valuation/krx_synthetic.json").read_text(encoding="utf-8"))
+TOP2 = ("krx_samsung_mcap", "krx_hynix_mcap", "krx_kospi_stocks_mcap")
 sys.path.insert(0, str(SCRIPTS))
 
 import valuation as va  # noqa: E402
@@ -57,6 +65,82 @@ def row(result: dict, metric: str) -> dict:
 
 def observation(result: dict, indicator: str) -> dict:
     return next(o for o in result["observations"] if o["indicator"] == indicator)
+
+
+@pytest.fixture(autouse=True)
+def no_krx_pause(monkeypatch):
+    """KRX 요청 간격은 실제 받기용. 간격 자체를 보는 테스트만 다시 켠다."""
+    monkeypatch.setattr(va, "KRX_INTERVAL_SECONDS", 0, raising=False)
+
+
+class KrxStub:
+    """127.0.0.1의 KRX Open API 고정 응답 서버. 픽스처에 없는 날은 빈 OutBlock_1(휴장)이다."""
+
+    def __init__(self, root: Path):
+        self.days = copy.deepcopy({k: v for k, v in KRX_FIXTURE.items() if k != "_meta"})
+        self.status: dict[str, int] = {}  # 엔드포인트 → 본문 대신 돌려줄 HTTP 상태(예: 401)
+        self.failures: dict[str, int] = {}  # 엔드포인트 → 정상 응답 전에 돌려줄 503 횟수
+        self.seen: list[tuple[str, str, str]] = []  # (엔드포인트, basDd, AUTH_KEY)
+        self.secrets = root / "secrets"
+        self.secrets.mkdir()
+        (self.secrets / "krx").write_text("FAKEKRXKEY", encoding="utf-8")
+        self.store = root / "store.json"
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                url = urllib.parse.urlsplit(self.path)
+                endpoint = url.path.removeprefix("/svc/apis/")
+                day = urllib.parse.parse_qs(url.query).get("basDd", [""])[0]
+                stub.seen.append((endpoint, day, self.headers.get("AUTH_KEY", "")))
+                if not url.path.startswith("/svc/apis/"):
+                    status, body = 404, {}
+                elif endpoint in stub.status:
+                    status, body = stub.status[endpoint], {"respMsg": "Unauthorized API Call", "respCode": "401"}
+                elif stub.failures.get(endpoint, 0) > 0:
+                    stub.failures[endpoint] -= 1
+                    status, body = 503, {}
+                else:
+                    status, body = 200, {"OutBlock_1": stub.days.get(endpoint, {}).get(day, [])}
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def asked(self, endpoint: str) -> list[str]:
+        return [day for ep, day, _ in self.seen if ep == endpoint]
+
+
+@pytest.fixture
+def krx(tmp_path, monkeypatch):
+    stub = KrxStub(tmp_path)
+    thread = threading.Thread(target=stub.server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(va, "KRX_BASE", stub.base + "/svc/apis/")
+    monkeypatch.setattr(va, "Z1_ZIP", stub.base + "/z1.zip")
+    monkeypatch.setattr(va, "KRX_FIRST_MONTH", "2026-10")
+    yield stub
+    stub.server.shutdown()
+    stub.server.server_close()
+    thread.join()
+
+
+def saved(stub: KrxStub) -> dict:
+    return json.loads(stub.store.read_text(encoding="utf-8"))
+
+
+def top2_store(days: list[str], samsung: list[str] | None = None) -> dict:
+    samsung = samsung or ["300"] * len(days)
+    return store_with(krx_samsung_mcap=dict(zip(days, samsung)), krx_hynix_mcap={d: "200" for d in days},
+                      krx_kospi_stocks_mcap={d: "1000" for d in days}, krx_kospi_mcap={d: "1000" for d in days})
 
 
 def test_percentile_is_mid_rank_and_direction_aware():
@@ -300,3 +384,176 @@ def test_parsers_read_real_shapes_and_errors_hide_keys():
     assert va.z1_column(buffer.getvalue(), "csv/F51_1_s.csv", "LM103164105.Q") == {"2026-Q1": "80"}
     assert va.scrub("https://ecos.bok.or.kr/api/StatisticSearch/SECRETKEY/json", ("SECRETKEY",)) == \
         "https://ecos.bok.or.kr/api/StatisticSearch/***/json"
+
+
+def top2_line(summary: str) -> str:
+    return next(line for line in summary.splitlines() if "삼성전자(보통주)+SK하이닉스" in line)
+
+
+def test_top2_share_is_computed_from_stock_daily_trades_and_settled_months_are_not_asked_again(krx):
+    result, _ = va.fetch(krx.store, va.date(2026, 11, 20), krx.secrets)
+    data = saved(krx)
+    assert not [p for p in result["problems"] if p.startswith(TOP2)]
+    assert data["series"]["krx_samsung_mcap"]["points"] == {"2026-10-30": "280", "2026-11-20": "300"}
+    assert data["series"]["krx_hynix_mcap"]["points"] == {"2026-10-30": "160", "2026-11-20": "200"}
+    # 분모 = 그날 유가증권 전 종목(삼성전자우 포함) 합, 분자에는 우선주 없음
+    assert data["series"]["krx_kospi_stocks_mcap"]["points"] == {"2026-10-30": "1000", "2026-11-20": "1000"}
+    assert {key for _, _, key in krx.seen if key} == {"FAKEKRXKEY"}
+    assert data["krxMonths"]["sto/stk_bydd_trd"]["2026-10"]["final"] is True
+    share = row(va.check(data, va.date(2026, 11, 20)), "kr_top2_share")
+    assert (share["latest"]["period"], share["latest"]["value"], share["latestDay"]) == ("2026-11", "50.00", "2026-11-20")
+    assert share["latestDayLabel"] == "그 달 확정 전 최근 거래일(월말 아님)"
+    assert [s["series"] for s in share["sources"]] == list(TOP2)
+    assert (share["crossCheck"]["status"], share["crossCheck"]["mismatchMonths"]) == ("맞음", [])  # 10월 +0.1%도 범위 안
+    october = krx.asked("sto/stk_bydd_trd").count("20261030")
+    va.fetch(krx.store, va.date(2026, 11, 20), krx.secrets)
+    assert krx.asked("sto/stk_bydd_trd").count("20261030") == october == 1
+
+
+def test_top2_share_unauthorized_service_is_a_named_fetch_failure(krx):
+    krx.status["sto/stk_bydd_trd"] = 401
+    result, code = va.fetch(krx.store, va.date(2026, 11, 20), krx.secrets)
+    data = saved(krx)
+    assert code == 1 and any(p.startswith("krx_samsung_mcap") and "401" in p for p in result["problems"])
+    assert data["series"]["krx_kospi_mcap"]["points"]  # 지수 서비스는 그대로 받음
+    assert len(krx.asked("sto/stk_bydd_trd")) == 1  # 401은 다시 묻지 않음
+    share = row(va.check(data, va.date(2026, 11, 20)), "kr_top2_share")
+    assert share["status"] == "결측" and share["fetchError"]
+    assert "받기 실패" in share["reason"] and "401" in share["reason"] and "이용 승인" in share["reason"]
+    assert "FAKEKRXKEY" not in krx.store.read_text(encoding="utf-8") + json.dumps(result, ensure_ascii=False)
+    # 종목 서비스 실패는 정책 관측(코스피 PER·미국 주식/GDP) 입력 실패가 아니다 → 래퍼는 이때도 record한다
+    assert {p.split(":")[0] for p in result["policyInputProblems"]} == {"ecos_kospi_per", "z1_nonfin_equity", "z1_gdp"}
+
+
+def test_top2_share_walks_back_over_a_market_holiday_and_never_asks_weekends(krx):
+    for endpoint in ("sto/stk_bydd_trd", "idx/kospi_dd_trd"):
+        krx.days[endpoint]["20261029"] = [dict(r, BAS_DD="20261029") for r in krx.days[endpoint].pop("20261030")]
+    va.fetch(krx.store, va.date(2026, 11, 22), krx.secrets)
+    data = saved(krx)
+    record = data["krxMonths"]["sto/stk_bydd_trd"]["2026-10"]
+    assert (record["date"], record["final"]) == ("2026-10-29", True)
+    assert "2026-10-30" in data["krxEmpty"]["sto/stk_bydd_trd"]
+    assert not {"20261031", "20261121", "20261122"} & set(krx.asked("sto/stk_bydd_trd"))
+    share = row(va.check(data, va.date(2026, 11, 22)), "kr_top2_share")
+    assert (share["latestDay"], share["latest"]["value"]) == ("2026-11-20", "50.00")
+
+
+def test_stock_rows_must_match_known_codes_names_and_market():
+    rows = KRX_FIXTURE["sto/stk_bydd_trd"]["20261120"]
+    names = tuple(va.SERIES[sid].spec[1] for sid in TOP2)
+    assert va.stock_values(rows, names, "20261120") == {"005930": "300", "000660": "200", names[2]: "1000"}
+    renamed = [dict(r, ISU_NM="하이닉스") if r["ISU_CD"] == "000660" else r for r in rows]
+    assert va.stock_values(renamed, names, "20261120")["000660"] == "200"  # 2012-03 상호 변경 전 이름
+    broken = {
+        "이름": [dict(r, ISU_NM="SK스퀘어") if r["ISU_CD"] == "000660" else r for r in rows],
+        "MKTCAP": [dict(r, MKTCAP="-") if r["ISU_CD"] == "900001" else r for r in rows],
+        "두 번": rows + [rows[0]],
+        "KOSDAQ": [dict(r, MKT_NM="KOSDAQ") if r["ISU_CD"] == "900002" else r for r in rows],
+        "005930 없음": [r for r in rows if r["ISU_CD"] != "005930"],
+        "BAS_DD": [dict(r, BAS_DD="20261119") if r["ISU_CD"] == "900001" else r for r in rows],
+    }
+    for message, block in broken.items():
+        with pytest.raises(va.Missing, match=message):
+            va.stock_values(block, names, "20261120")
+
+
+def test_top2_share_cross_checks_the_total_against_the_kospi_index(tmp_path):
+    days = [f"{m}-20" for m in months("2026-11", 203)]
+    store = top2_store(days)
+    result = va.check(store, va.date(2026, 11, 20))
+    ok = row(result, "kr_top2_share")
+    assert (ok["status"], ok["crossCheck"]["status"], ok["crossCheck"]["mismatchMonths"]) == ("정상", "맞음", [])
+    store["series"]["krx_kospi_mcap"]["points"]["2026-11-20"] = "980"  # 전 종목 합이 지수 시총보다 2.04% 큼
+    store["series"]["krx_kospi_mcap"]["points"]["2015-03-20"] = "1100"
+    bad = va.check(store, va.date(2026, 11, 20))
+    share = row(bad, "kr_top2_share")
+    assert (share["status"], share["crossCheck"]["status"]) == ("검산 불일치", "불일치")
+    assert share["crossCheck"]["mismatchMonths"] == ["2015-03", "2026-11"]
+    assert "검산 불일치" in top2_line(bad["summary"]) and "2.041%" in top2_line(bad["summary"])
+    del store["series"]["krx_kospi_mcap"]["points"]["2026-11-20"]
+    unknown = row(va.check(store, va.date(2026, 11, 20)), "kr_top2_share")
+    assert unknown["crossCheck"]["status"] == "검산 못 함" and unknown["status"] == "검산 불일치"
+    store = top2_store(days)
+    store["series"]["krx_kospi_mcap"]["points"]["2026-11-20"] = "1001"  # 전 종목 합이 0.1% 작음 = 행이 빠졌을 수 있음
+    short = row(va.check(store, va.date(2026, 11, 20)), "kr_top2_share")
+    assert (short["status"], short["crossCheck"]["status"], short["crossCheck"]["diffPct"]) == ("검산 불일치", "불일치", "-0.100")
+    store = top2_store(days)
+    store["series"]["krx_kospi_mcap"]["points"] = {}
+    none = row(va.check(store, va.date(2026, 11, 20)), "kr_top2_share")
+    assert (none["status"], len(none["crossCheck"]["uncheckedMonths"])) == ("검산 못 함", 203)
+
+
+def test_top2_share_line_is_deterministic_and_says_the_history_starts_in_2010(tmp_path):
+    days = [f"{m}-20" for m in months("2026-11", 203)]
+    store = top2_store(days, [str(100 + i) for i in range(203)])
+    first = check_cli(tmp_path, store, as_of="2026-11-20")
+    second = check_cli(tmp_path, store, as_of="2026-11-20")
+    assert first[2] == second[2]
+    line = top2_line(first[1]["summary"])
+    assert "결측" not in line and "과거 2010-01~2026-11 203점 중 과열 쪽 백분위 99.8" in line
+    assert "창 짧음(목표 240점, 자료가 2010-01부터라)" in line
+
+
+def test_krx_calls_are_spaced_and_only_transient_errors_are_retried_up_to_the_cap(krx, monkeypatch):
+    monkeypatch.setattr(va, "KRX_INTERVAL_SECONDS", 0.05)
+    calls: list[tuple[float, float]] = []
+    real = va.http_json
+
+    def timed(url, headers, secrets):
+        start = time.monotonic()
+        try:
+            return real(url, headers, secrets)
+        finally:
+            calls.append((start, time.monotonic()))
+
+    monkeypatch.setattr(va, "http_json", timed)
+    krx.failures["sto/stk_bydd_trd"] = 2  # 503 두 번 뒤 정상
+    result, _ = va.fetch(krx.store, va.date(2026, 11, 20), krx.secrets)
+    assert not [p for p in result["problems"] if p.startswith(TOP2)]
+    assert krx.asked("sto/stk_bydd_trd")[:3] == ["20261030"] * 3
+    assert all(nxt[0] - prev[1] >= 0.05 for prev, nxt in zip(calls, calls[1:]))
+    krx.failures["sto/stk_bydd_trd"] = 99
+    krx.store.unlink()
+    before = len(krx.asked("sto/stk_bydd_trd"))
+    result, code = va.fetch(krx.store, va.date(2026, 11, 20), krx.secrets)
+    assert code == 1 and any(p.startswith("krx_samsung_mcap") and "503" in p for p in result["problems"])
+    assert len(krx.asked("sto/stk_bydd_trd")) - before == 1 + va.KRX_RETRIES
+
+
+def test_top2_share_never_reaches_policy_observations(tmp_path):
+    base = store_with(ecos_kospi_per=ramp("2026-09", 240))
+    with_top2 = copy.deepcopy(base)
+    with_top2["series"].update(top2_store([f"{m}-20" for m in months("2026-11", 203)])["series"])
+    plain, top2 = va.check(base, va.date(2026, 11, 20)), va.check(with_top2, va.date(2026, 11, 20))
+    assert row(top2, "kr_top2_share")["heatPct"] is not None
+    assert plain["observations"] == top2["observations"]
+    assert all(o["computed"]["metric"] != "kr_top2_share" for o in top2["observations"])
+
+
+def test_krx_rows_must_be_for_the_asked_day_and_shape(krx):
+    krx.days["sto/stk_bydd_trd"]["20261120"] = [dict(r, BAS_DD="20261119") for r in krx.days["sto/stk_bydd_trd"]["20261120"]]
+    result, code = va.fetch(krx.store, va.date(2026, 11, 20), krx.secrets)
+    assert code == 1 and any(p.startswith("krx_samsung_mcap") and "BAS_DD" in p for p in result["problems"])
+    assert "2026-11-20" not in saved(krx)["series"]["krx_samsung_mcap"]["points"]
+    assert "2026-11" not in saved(krx)["krxMonths"]["sto/stk_bydd_trd"]
+
+
+@pytest.mark.parametrize("payload", [{}, {"respCode": "500", "respMsg": "error"}, {"OutBlock_1": None}, []])
+def test_krx_response_without_a_block_list_is_a_failure_not_a_holiday(tmp_path, monkeypatch, payload):
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "krx").write_text("FAKEKRXKEY", encoding="utf-8")
+    monkeypatch.setattr(va, "KRX_FIRST_MONTH", "2026-10")
+
+    def krx(url, headers, _secrets, *rest):
+        if "krx.co.kr" not in url:
+            raise va.Missing("not under test")
+        return payload
+
+    monkeypatch.setattr(va, "http_json", krx)
+    monkeypatch.setattr(va, "http_bytes", krx)
+    store = tmp_path / "store.json"
+    result, code = va.fetch(store, va.date(2026, 11, 20), secrets)
+    data = json.loads(store.read_text(encoding="utf-8"))
+    assert code == 1 and any(p.startswith("krx_samsung_mcap") and "OutBlock_1" in p for p in result["problems"])
+    assert not data["krxEmpty"].get("sto/stk_bydd_trd") and not data["krxMonths"].get("sto/stk_bydd_trd")

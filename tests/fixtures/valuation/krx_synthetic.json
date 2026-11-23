@@ -1,0 +1,131 @@
+{
+ "_meta": {
+  "note": "합성 숫자. 실제 KRX 값이 아니다(KRX 자료는 제3자 제공 금지). 필드 이름·모양만 2026-11-23 실제 응답(sto/stk_bydd_trd·idx/kospi_dd_trd)과 같다. 목록에 없는 날은 빈 OutBlock_1(휴장)."
+ },
+ "sto/stk_bydd_trd": {
+  "20261030": [
+   {
+    "BAS_DD": "20261030",
+    "ISU_CD": "005930",
+    "ISU_NM": "삼성전자",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "280",
+    "LIST_SHRS": "1"
+   },
+   {
+    "BAS_DD": "20261030",
+    "ISU_CD": "005935",
+    "ISU_NM": "삼성전자우",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "40",
+    "LIST_SHRS": "1"
+   },
+   {
+    "BAS_DD": "20261030",
+    "ISU_CD": "000660",
+    "ISU_NM": "SK하이닉스",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "160",
+    "LIST_SHRS": "1"
+   },
+   {
+    "BAS_DD": "20261030",
+    "ISU_CD": "900001",
+    "ISU_NM": "가상종목A",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "300",
+    "LIST_SHRS": "1"
+   },
+   {
+    "BAS_DD": "20261030",
+    "ISU_CD": "900002",
+    "ISU_NM": "가상종목B",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "220",
+    "LIST_SHRS": "1"
+   }
+  ],
+  "20261120": [
+   {
+    "BAS_DD": "20261120",
+    "ISU_CD": "005930",
+    "ISU_NM": "삼성전자",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "300",
+    "LIST_SHRS": "1"
+   },
+   {
+    "BAS_DD": "20261120",
+    "ISU_CD": "005935",
+    "ISU_NM": "삼성전자우",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "40",
+    "LIST_SHRS": "1"
+   },
+   {
+    "BAS_DD": "20261120",
+    "ISU_CD": "000660",
+    "ISU_NM": "SK하이닉스",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "200",
+    "LIST_SHRS": "1"
+   },
+   {
+    "BAS_DD": "20261120",
+    "ISU_CD": "900001",
+    "ISU_NM": "가상종목A",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "250",
+    "LIST_SHRS": "1"
+   },
+   {
+    "BAS_DD": "20261120",
+    "ISU_CD": "900002",
+    "ISU_NM": "가상종목B",
+    "MKT_NM": "KOSPI",
+    "SECT_TP_NM": "",
+    "TDD_CLSPRC": "1",
+    "MKTCAP": "210",
+    "LIST_SHRS": "1"
+   }
+  ]
+ },
+ "idx/kospi_dd_trd": {
+  "20261030": [
+   {
+    "BAS_DD": "20261030",
+    "IDX_CLSS": "KOSPI",
+    "IDX_NM": "코스피",
+    "CLSPRC_IDX": "1",
+    "MKTCAP": "999"
+   }
+  ],
+  "20261120": [
+   {
+    "BAS_DD": "20261120",
+    "IDX_CLSS": "KOSPI",
+    "IDX_NM": "코스피",
+    "CLSPRC_IDX": "1",
+    "MKTCAP": "1000"
+   }
+  ]
+ }
+}
