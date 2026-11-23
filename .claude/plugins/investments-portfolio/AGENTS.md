@@ -69,7 +69,7 @@ investments-portfolio/
 
 `scripts/drift_watch.py`(같은 폴더): 형이 따르는 추천안의 실행 기준(비공개, 기준 미정이면 꺼짐)에서 KRX 지수·ETF NAV·공제회 예금 금리 대리로 지금 비중을 추정하고 `rebalance`·`dc_limits.check`·쏠림(SKILL §4.2)으로 판정해 새 이탈만 알린다. 출력에 금액 없음. 설계는 `docs/policy-redesign.md` §5.1.
 
-`scripts/valuation.py`(같은 폴더): 한국은행 ECOS·한국거래소 Open API 지수·연준 Z.1에서만 받아(FRED·Yahoo 안 씀) git 무시 store에 쌓고, 밸류에이션 수준·신용융자·상장 순증·업종/초대형주 쏠림의 과거 20년 백분위를 결측·한 곳 출처·기준일 오래됨과 함께 낸다. 주간 경제 보고서 "과열 점검" 절의 원본(`~/.geumdori/bin/sema-valuation.sh --report`). 정책 지표 `kr/us/dev/em_valuation_pct` 관측은 `decide --log`로 읽히지만 정책 승인 전 효과 0. 설계는 `docs/policy-redesign.md` §3.1.
+`scripts/valuation.py`(같은 폴더): 한국은행 ECOS·한국거래소 Open API(지수, 유가증권 일별매매정보의 삼성전자·SK하이닉스와 전 종목 합만)·연준 Z.1에서만 받아(FRED·Yahoo 안 씀) git 무시 store에 쌓고, 밸류에이션 수준·신용융자·상장 순증·업종/초대형주 쏠림의 과거 20년 백분위를 결측·한 곳 출처·기준일 오래됨과 함께 낸다. 주간 경제 보고서 "과열 점검" 절의 원본(`~/.geumdori/bin/sema-valuation.sh --report`). 정책 지표 `kr/us/dev/em_valuation_pct` 관측은 `decide --log`로 읽히지만 정책 승인 전 효과 0. 설계는 `docs/policy-redesign.md` §3.1.
 
 ## DATA PIPELINE — `skills/data-updater/scripts/`
 
