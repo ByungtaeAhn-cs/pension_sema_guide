@@ -17,6 +17,7 @@
 - `_meta`: version `2026-10-30`, sourceFile `26년11월_상품제안서_퇴직연금(DCIRP).csv`, recordCount 204, missing 3개
 - per-fund: `fundCode, name, company, riskLevel(int), riskName, return10y..return6m(str), netAssets(str), inceptionDate, isAffiliate(bool), fundType`
 - **수익률 단위**(제로인 상품제안서 관행, all_fund_data 동일): `return6m`/`return1y` = **누적(cumulative)**, `return3y`/`return5y`/`return7y`/`return10y` = **연환산(annualized %/yr)**. tdf_data는 전 구간 누적이므로 직접 교차비교 금지(단위 정규화 후 비교).
+- **순자산 단위**: `netAssets`는 **천원**(1억원 = 100,000천원). fund_data·all_fund_data·tdf_data가 같은 단위이고, 억원 → 천원 변환은 `update_fund_data.py` 한 곳에서만 한다. `_meta.netAssetsUnit: "천원"`이 없는 fund_data·all_fund_data(`archive/` 포함)는 실제의 1/10로 저장된 옛 파일이라 `update_tdf_data.py --from-proposal`이 거부한다 — 상품제안서를 다시 변환할 것.
 - **JOIN KEYS**: `fund_fees`는 `fundCode`로, `fund_classification`은 **펀드명(name)**으로 조인
 
 **fund_classification.json** = `{ "펀드명": { category, riskAsset, riskStatus, riskBasis, needsConfirmation, typeTag, assetClass, region, themes, hedged, riskLevel, source, generatedAt } }`

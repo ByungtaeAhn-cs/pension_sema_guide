@@ -439,8 +439,16 @@ def refresh_from_proposal(tdf_data: JsonObject, all_fund_data: JsonObject) -> Js
     numbers: 6M/1Y 누적 as-is, 3Y 연환산 -> 누적 (tdf contract), 위험등급, 순자산 천원.
     Rows whose fundCode is absent from the proposal keep no numbers and are listed in
     `_meta.notInProposal` instead of carrying stale values.
+
+    Raises ValueError when all_fund_data does not declare netAssets in 천원: files written
+    before the unit fix hold 억원 x 10000, and copying them would store 1/10 of the real size.
     """
     auth_meta = cast(JsonObject, all_fund_data.get("_meta", {}))
+    if auth_meta.get("netAssetsUnit") != "천원":
+        raise ValueError(
+            "all_fund_data.json에 순자산 단위 표식(_meta.netAssetsUnit=천원)이 없음: 순자산이 1/10로 저장된 옛 파일. "
+            "update_fund_data.py로 상품제안서를 다시 변환한 뒤 실행할 것"
+        )
     version = str(auth_meta.get("version", ""))
     current_year = _derive_current_year(version)
     auth_by_code: dict[str, JsonObject] = {
@@ -468,9 +476,8 @@ def refresh_from_proposal(tdf_data: JsonObject, all_fund_data: JsonObject) -> Js
             )
             fund["riskLevel"] = auth.get("riskLevel", fund.get("riskLevel"))
             fund["riskName"] = auth.get("riskName", fund.get("riskName"))
-            # all_fund_data netAssets = 순자산총액(억원) x 10000; tdf netAssets is 천원 (1억원 = 100000천원).
-            net_assets = _to_float(auth.get("netAssets"))
-            fund["netAssets"] = str(int(round(net_assets * 10))) if net_assets is not None else ""
+            # 두 파일 모두 천원 단위. 억원 → 천원 변환은 update_fund_data.py 한 곳에서만 한다.
+            fund["netAssets"] = str(auth.get("netAssets", ""))
         target_year = fund.get("targetYear")
         if isinstance(target_year, int):
             fund["recommendedAgeBand"] = derive_recommended_age_band(target_year, current_year)

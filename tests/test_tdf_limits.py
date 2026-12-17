@@ -37,7 +37,7 @@ def test_04_proposal_refresh_rederives_stored_true_without_evidence():
             {"fundCode": "K2", "name": QUALIFIED, "tdfQualified": True, "targetYear": 2055},
         ],
     }
-    out = refresh_from_proposal(stored, {"_meta": {"version": "2026-10-30"}, "funds": []})
+    out = refresh_from_proposal(stored, {"_meta": {"version": "2026-10-30", "netAssetsUnit": "천원"}, "funds": []})
     by_code = {f["fundCode"]: f for f in out["funds"]}
     assert by_code["K1"]["tdfQualified"] is False
     assert by_code["K2"]["tdfQualified"] is True

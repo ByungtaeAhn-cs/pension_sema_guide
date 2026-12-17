@@ -14,7 +14,8 @@
 | test_enrich.py | 보강 파이프라인 전체 |
 | test_cli.py / test_integration.py | CLI 종단 동작 |
 | test_year_derive.py | 기준년도/연령대 산출 (`_derive_current_year`) |
-| test_from_proposal.py | `--from-proposal` TDF 상품제안서 기준 갱신 (`refresh_from_proposal`) |
+| test_update_fund_data.py | `update_fund_data.py` 상품제안서 CSV 변환: 순자산 억원 → 천원(규모 점수 문턱 100억원, TDF 행과 같은 값), 위험등급 칸의 공백·줄바꿈 허용, 못 읽는 위험등급은 0이 아니라 저장 전 중단 |
+| test_from_proposal.py | `--from-proposal` TDF 상품제안서 기준 갱신 (`refresh_from_proposal`), 순자산 단위 표식이 없는 옛 파일은 거부 |
 | test_verify_consistency.py | 정합성 게이트 자체 검증 (dangling/date/freshness — 원천 기준일·적용기간·파라미터별 확인일 포함/dup/manifest) |
 | test_classify_risk.py | `classify_funds.py` 위험자산(riskStatus, 감독규정 제11조①)·환헤지(UH 우선)·지역(해외 이름이 korea 기본값으로 빠지지 않게) 분류 |
 | test_tdf_limits.py | TDF 적격 근거(`tdfQualified`)와 `--input --base-date` 기준일 |

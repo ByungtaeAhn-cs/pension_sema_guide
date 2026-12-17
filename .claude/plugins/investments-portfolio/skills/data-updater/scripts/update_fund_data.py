@@ -265,20 +265,26 @@ def parse_risk_level(risk_str):
     """Parse 위험등급 string
 
     Args:
-        risk_str: "N등급(위험명)" format
+        risk_str: "N등급(위험명)" format. Whitespace and line breaks are ignored
+            (26년 12월 상품제안서부터 "1등급\\n(매우 높은 위험)")
 
     Returns:
-        tuple: (level: int, name: str with spaces removed)
+        tuple: (level: int 1~6, name: str with whitespace removed)
+
+    Raises:
+        ValueError: If the cell is not a readable 1~6 등급 (never falls back to 0)
 
     Example:
         "2등급(높은 위험)" → (2, "높은위험")
     """
-    match = re.match(r"(\d+)등급\((.+)\)", risk_str)
-    if match:
-        level = int(match.group(1))
-        name = match.group(2).replace(" ", "")  # Remove spaces
-        return level, name
-    return 0, ""  # Fallback for unparseable
+    match = re.fullmatch(r"([1-6])등급\((.+)\)", re.sub(r"\s+", "", risk_str))
+    if not match:
+        raise ValueError(f"위험등급을 읽을 수 없음: {risk_str!r}")
+    return int(match.group(1)), match.group(2)
+
+
+# 1억원 = 100,000천원. netAssets 는 천원 단위다 (funds/AGENTS.md, fund_score.py size_points).
+THOUSAND_KRW_PER_EOK = 100_000
 
 
 def parse_fund_data(row, header):
@@ -290,6 +296,9 @@ def parse_fund_data(row, header):
 
     Returns:
         dict: Fund data following SCHEMA.md specification
+
+    Raises:
+        ValueError: If 위험등급 is unreadable
     """
     # Create header index mapping
     col_idx = {name: i for i, name in enumerate(header)}
@@ -310,11 +319,11 @@ def parse_fund_data(row, header):
     risk_str = get_cell("위험등급")
     risk_level, risk_name = parse_risk_level(risk_str)
 
-    # Convert 순자산: remove commas, multiply by 10000 (억원 → 천원)
+    # Convert 순자산: remove commas, 억원 → 천원
     net_assets_str = get_cell("순자산총액(억원)").replace(",", "")
     if net_assets_str:
         try:
-            net_assets = str(int(float(net_assets_str) * 10000))
+            net_assets = str(round(float(net_assets_str) * THOUSAND_KRW_PER_EOK))
         except ValueError:
             net_assets = "0"
     else:
@@ -598,24 +607,35 @@ def process_csv(csv_path, output_dir, dry_run, codes_file=None):
     # Parse all rows
     fund_data_list = []
     fund_fees_dict = {}
+    unreadable_rows = []
 
     for row in data_rows:
         # Skip empty rows
         if not row or not any(cell.strip() for cell in row):
             continue
 
-        # Parse fund data
-        fund_data = parse_fund_data(row, header)
-
-        # Skip rows without fundCode
-        if not fund_data["fundCode"]:
-            continue
-
-        fund_data_list.append(fund_data)
-
         # Parse fund fees
         fund_fees = parse_fund_fees(row, header)
+
+        # Skip rows without fundCode
+        if not fund_fees["fundCode"]:
+            continue
+
         fund_fees_dict[fund_fees["fundCode"]] = fund_fees
+
+        # Parse fund data
+        try:
+            fund_data_list.append(parse_fund_data(row, header))
+        except ValueError as e:
+            unreadable_rows.append(f"{fund_fees['fundCode']}: {e}")
+
+    # Stop before writing anything: a guessed value would silently change fund selection
+    if unreadable_rows:
+        shown = "\n  ".join(unreadable_rows[:10])
+        more = f"\n  ... 외 {len(unreadable_rows) - 10}개" if len(unreadable_rows) > 10 else ""
+        raise ValueError(
+            f"{len(unreadable_rows)}개 행을 읽지 못해 변환을 중단함 (저장한 파일 없음)\n  {shown}{more}"
+        )
 
     # Display sample funds
     print(f"Total funds parsed: {len(fund_data_list)}")
@@ -682,6 +702,7 @@ def process_csv(csv_path, output_dir, dry_run, codes_file=None):
             "sourceFile": Path(csv_path).name,
             "updatedAt": timestamp,
             "recordCount": len(fund_data_list),
+            "netAssetsUnit": "천원",
         },
         "funds": fund_data_list,
     }
